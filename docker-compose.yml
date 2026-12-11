@@ -8,10 +8,8 @@ services:
       - "8080:8080"
     volumes:
       - preflight-data:/opt/preflight/data
-    security_opt:
-      # 允许 ELF 内 setrlimit / sigaltstack / 真实 SIGSEGV (默认 seccomp 已放行,
-      # 此处显式声明不屏蔽这些能力)
-      - no-new-privileges:false
+    # 默认 seccomp 已放行 setrlimit / sigaltstack / 真实 SIGSEGV,
+    # 无需额外 security_opt; 也不给容器额外权限。
     restart: unless-stopped
 
 volumes:

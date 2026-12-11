@@ -1,9 +1,12 @@
-CC      ?= gcc
+ifeq ($(origin CC),default)
+CC := gcc
+endif
 CFLAGS  ?= -O2 -Wall -Wextra
 BUILD   := build
 ELF     := $(BUILD)/expander
+PYTHON  ?= python3
 
-.PHONY: all run test clean
+.PHONY: all run test test-concurrency clean
 
 all: $(ELF)
 
@@ -14,10 +17,13 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 run: $(ELF)
-	cd app && EXPANDER_BIN=$(CURDIR)/$(ELF) python3 -I webapp.py
+	cd app && EXPANDER_BIN=$(CURDIR)/$(ELF) $(PYTHON) -I webapp.py
 
 test: $(ELF)
-	python3 -I tests/smoke_test.py
+	$(PYTHON) -I tests/smoke_test.py
+
+test-concurrency: $(ELF)
+	$(PYTHON) -I tests/concurrency_test.py
 
 clean:
 	rm -rf $(BUILD) data

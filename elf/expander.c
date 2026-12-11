@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -269,6 +270,17 @@ static void clamp_stack(rlim_t kb)
     }
 }
 
+/* 隔离 core 现场: 崩溃单仍以真实信号终止, 但不再触发 apport/systemd-coredump
+ * 管道 —— 该管道会让每次 SIGSEGV 退出多等 200ms 以上, 并可能在磁盘留下
+ * core 残留。RLIMIT_CORE=0 与 PR_SET_DUMPABLE=0 双保险 (后者也覆盖
+ * core_pattern 为管道且 RLIMIT_CORE=0 时仍会启动 helper 的发行版)。 */
+static void suppress_core_dump(void)
+{
+    struct rlimit rl = {0, 0};
+    setrlimit(RLIMIT_CORE, &rl);
+    (void)prctl(PR_SET_DUMPABLE, 0); /* 某些受限容器会拒绝, 非致命 */
+}
+
 /* ---------------- 递归展开 ---------------- */
 
 __attribute__((noinline))
@@ -338,7 +350,7 @@ static int run_order(order_t *o)
 
     char layers_path[4200];
     snprintf(layers_path, sizeof(layers_path), "%s/%s", o->order_dir, LAYERS_NAME);
-    o->layers_fd = open(layers_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    o->layers_fd = open(layers_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (o->layers_fd < 0) {
         fprintf(stderr, "open %s: %s\n", layers_path, strerror(errno));
         return -1;
@@ -378,6 +390,8 @@ static int run_order(order_t *o)
         "\"pid\":%ld,"
         "\"state\":\"done\","
         "\"max_layers\":%d,"
+        "\"bad_layer\":%d,"
+        "\"exit139_layer\":%d,"
         "\"depth_reached\":%d,"
         "\"altstack\":%s,"
         "\"site_present\":true,"
@@ -386,7 +400,8 @@ static int run_order(order_t *o)
         "\"fault_class\":null,"
         "\"updated_at\":\"%s\""
         "}\n",
-        o->board, (long)getpid(), o->layers, o->layers,
+        o->board, (long)getpid(), o->layers, o->bad_layer, o->exit139_layer,
+        o->layers,
         o->altstack ? "true" : "false", now);
     write_status(o, json);
     return 0;
@@ -478,6 +493,7 @@ int main(int argc, char **argv)
         return 2;
     }
     clamp_stack((rlim_t)stack_kb);
+    suppress_core_dump();
     parse_stack_mapping();
     install_segv_handler(altstack);
 

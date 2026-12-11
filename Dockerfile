@@ -3,7 +3,7 @@
 FROM gcc:14-bookworm AS builder
 WORKDIR /src
 COPY elf/expander.c ./expander.c
-RUN gcc -O2 -Wall -Wextra -o /out/expander expander.c
+RUN mkdir -p /out && gcc -O2 -Wall -Wextra -o /out/expander expander.c
 
 # 阶段 2: 仅标准库的 Python 运行时, 无需 pip 安装
 FROM python:3.12-slim-bookworm

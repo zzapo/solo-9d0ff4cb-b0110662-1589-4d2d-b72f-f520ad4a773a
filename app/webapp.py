@@ -10,8 +10,10 @@ webapp.py - 光绘预检页 (Python 标准库实现, 无需第三方依赖)
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -33,9 +35,15 @@ EXPANDER_BIN = os.environ.get(
     "EXPANDER_BIN", os.path.join(os.path.dirname(HERE), "build", "expander")
 )
 PORT = int(os.environ.get("PORT", "8080"))
+FORENSIC_CACHE_ROOT = os.environ.get(
+    "FORENSIC_CACHE_ROOT", os.path.join(DATA_ROOT, "_forensic_cache")
+)
+runner.set_cache_root(FORENSIC_CACHE_ROOT)
 
 _batches_lock = threading.Lock()
-_run_lock = threading.Lock()  # 同一时刻只允许一个批跑, 避免抢占 128KiB 栈语义
+# 批跑并发执行: 后到批次不再 409, 由 runner 的全局配额 (<=4 存活展开器)
+# 统一限流, 保证同一时刻存活展开器不超上限。
+_active_batches: dict[str, dict] = {}
 
 
 def _load_batch_meta(batch_id: str) -> dict | None:
@@ -51,10 +59,25 @@ def _list_batches() -> list[dict]:
     if not os.path.isdir(DATA_ROOT):
         return []
     out = []
+    seen = set()
     for name in sorted(os.listdir(DATA_ROOT), reverse=True):
+        if name.startswith("_"):
+            continue
         meta = _load_batch_meta(name)
         if meta:
+            seen.add(name)
             out.append({
+                "id": name,
+                "mode": meta.get("mode"),
+                "created_at": meta.get("created_at"),
+                "state": meta.get("state"),
+                "order_count": len(meta.get("orders", [])),
+            })
+    with _batches_lock:
+        active = {k: copy.deepcopy(v["meta"]) for k, v in _active_batches.items()}
+    for name, meta in active.items():
+        if name not in seen:
+            out.insert(0, {
                 "id": name,
                 "mode": meta.get("mode"),
                 "created_at": meta.get("created_at"),
@@ -64,36 +87,78 @@ def _list_batches() -> list[dict]:
     return out
 
 
+def _lookup_batch(batch_id: str) -> dict | None:
+    """读批次元数据; 运行中的批次以内存最新状态为准 (磁盘为异步快照)。"""
+    with _batches_lock:
+        active = _active_batches.get(batch_id)
+        if active is not None:
+            return copy.deepcopy(active["meta"])
+    return _load_batch_meta(batch_id)
+
+
 def _execute(batch_id: str, mode: str, orders: list[dict]) -> None:
     batch_dir = os.path.join(DATA_ROOT, batch_id)
     meta_path = os.path.join(batch_dir, "batch.json")
+    results: list[dict] = [runner.base_result(o) for o in orders]
 
-    def save_meta(state: str, results: list[dict] | None = None) -> None:
-        meta = _load_batch_meta(batch_id) or {}
-        meta.update({
-            "mode": mode,
-            "orders": orders,
-            "state": state,
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        })
-        if results is not None:
-            meta["results"] = results
+    def snapshot(state: str) -> dict:
+        with _batches_lock:
+            return {
+                "id": batch_id,
+                "mode": mode,
+                "orders": orders,
+                "state": state,
+                "results": copy.deepcopy(results),
+                "created_at": _active_batches.get(batch_id, {})
+                .get("meta", {}).get("created_at"),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+
+    def save_meta(state: str) -> None:
+        meta = snapshot(state)
+        with _batches_lock:
+            current = _active_batches.get(batch_id)
+            if current:
+                current["meta"] = meta
         runner.write_status(meta_path, meta)
 
-    with _run_lock:
+    def on_update(index: int, r: dict) -> None:
+        with _batches_lock:
+            results[index] = copy.deepcopy(r)
         save_meta("running")
-        try:
-            if mode == "plain":
-                results = runner.run_plain(batch_dir, orders, EXPANDER_BIN)
-            else:
-                results = runner.run_forensic(batch_dir, orders, EXPANDER_BIN)
-            save_meta("finished", results)
-        except Exception as exc:  # 驱动本身异常也要在页面可见
-            meta = _load_batch_meta(batch_id) or {}
-            meta.update({"state": "error", "error": repr(exc),
-                         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                     time.gmtime())})
-            runner.write_status(meta_path, meta)
+
+    def on_start(index: int, r: dict) -> None:
+        with _batches_lock:
+            r = dict(r)
+            r["state"] = "running"
+            r["termination"] = "running"
+            r["termination_label"] = "运行中"
+            results[index] = r
+        save_meta("running")
+
+    try:
+        save_meta("running")
+        if mode == "plain":
+            final = runner.run_plain(batch_dir, orders, EXPANDER_BIN,
+                                     on_update=on_update)
+        else:
+            final = runner.run_forensic(batch_dir, orders, EXPANDER_BIN,
+                                        max_workers=4, on_start=on_start,
+                                        on_update=on_update)
+        with _batches_lock:
+            results[:] = final
+        save_meta("finished")
+    except Exception as exc:  # 驱动本身异常也要在页面可见
+        err_meta = snapshot("error")
+        err_meta["error"] = repr(exc)
+        with _batches_lock:
+            current = _active_batches.get(batch_id)
+            if current:
+                current["meta"] = err_meta
+        runner.write_status(meta_path, err_meta)
+    finally:
+        with _batches_lock:
+            _active_batches.pop(batch_id, None)
 
 
 PAGE = """<!doctype html>
@@ -183,7 +248,9 @@ B-005,8,0,3</textarea>
 </main>
 
 <script>
-let currentBatch = null, pollTimer = null;
+let currentBatch = null;
+let known = [];      // 最近提交的批次 id (可连续发批)
+let polling = null;  // 全局轮询计时器
 
 function esc(s){ return String(s ?? '').replace(/[&<>"]/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
@@ -200,7 +267,7 @@ function parseOrders(text){
 
 function statePill(s){
   const map = {done:'正常完成', crashed:'SIGSEGV 崩溃', exited139:'主动退出 139',
-               not_run:'未执行', running:'运行中'};
+               not_run:'未执行', running:'运行中', queued:'排队中', error:'异常'};
   return `<span class="pill s-${esc(s)}">${esc(map[s] || s)}</span>`;
 }
 
@@ -209,9 +276,7 @@ function render(meta){
     meta ? `批次 ${esc(meta.id)} · ${meta.mode==='plain'?'原样批跑':'取证续检'} · ${esc(meta.state)}` : '';
   const tb = document.getElementById('rows');
   if (!meta || !meta.results){
-    tb.innerHTML = meta && meta.state==='running'
-      ? '<tr><td colspan="9" class="muted">运行中…</td></tr>'
-      : '<tr><td colspan="9" class="muted">尚未运行</td></tr>';
+    tb.innerHTML = '<tr><td colspan="9" class="muted">尚未运行</td></tr>';
     return;
   }
   tb.innerHTML = meta.results.map((r, i) => `
@@ -229,26 +294,40 @@ function render(meta){
     </tr>`).join('');
 }
 
-async function refresh(){
-  const res = await fetch('/api/batches');
-  const list = await res.json();
-  document.getElementById('batches').innerHTML = list.length
-    ? list.map(b => `<a href="#" onclick="load('${b.id}');return false;">${b.id}</a>`
-        + `<span class="muted">[${b.mode==='plain'?'原样':'取证'} · ${b.state} · ${b.order_count}单]</span><br>`).join('')
-    : '<span>暂无</span>';
-  if (currentBatch){
-    const m = await (await fetch('/api/batch/' + currentBatch)).json();
-    render(m);
-    if (m.state === 'running' || m.state === 'queued') return;
-    clearInterval(pollTimer); pollTimer = null;
-    document.getElementById('go').disabled = false;
-  }
+function batchLine(b){
+  const active = b.state === 'running' || b.state === 'queued';
+  const mark = b.id === currentBatch ? '▶ ' : '';
+  return `<a href="#" onclick="load('${b.id}');return false;">${mark}${b.id}</a>`
+    + `<span class="muted">[${b.mode==='plain'?'原样':'取证'} · ${b.state} · ${b.order_count}单]</span>`;
+}
+
+async function refreshOnce(){
+  try {
+    const list = await (await fetch('/api/batches')).json();
+    const live = list.filter(b => b.state === 'running' || b.state === 'queued');
+    document.getElementById('batches').innerHTML = list.length
+      ? list.map(batchLine).join('<br>') : '<span>暂无</span>';
+    document.getElementById('runmsg').textContent = live.length
+      ? `并发批次 ${live.length} 个运行中 (存活展开器上限 4)` : '';
+    for (const id of known){
+      const r = await fetch('/api/batch/' + id);
+      if (!r.ok) continue;
+      const m = await r.json();
+      if (id === currentBatch) render(m);
+    }
+  } catch (e) { /* 网络抖动: 下轮重试 */ }
+}
+
+function startPolling(){
+  if (polling) return;
+  polling = setInterval(refreshOnce, 400);
 }
 
 async function load(id){
   currentBatch = id;
-  const m = await (await fetch('/api/batch/' + id)).json();
-  render(m);
+  const r = await fetch('/api/batch/' + id);
+  if (r.ok) render(await r.json());
+  startPolling();
 }
 
 document.getElementById('go').onclick = async () => {
@@ -257,18 +336,19 @@ document.getElementById('go').onclick = async () => {
   catch(e){ alert(e.message); return; }
   if (!orders.length){ alert('至少一单'); return; }
   const mode = document.getElementById('mode').value;
-  document.getElementById('go').disabled = true;
-  document.getElementById('runmsg').textContent = '已提交, 等待执行…';
+  document.getElementById('runmsg').textContent = '提交中…';
   const res = await fetch('/api/run', {method:'POST',
     headers:{'Content-Type':'application/json'},
     body: JSON.stringify({mode, orders})});
   const j = await res.json();
-  if (!res.ok){ alert(j.error || '提交失败'); document.getElementById('go').disabled=false; return; }
+  if (!res.ok){ alert(j.error || '提交失败'); return; }
   currentBatch = j.batch_id;
-  document.getElementById('runmsg').textContent = '批次 ' + j.batch_id;
-  pollTimer = setInterval(refresh, 500);
+  if (!known.includes(j.batch_id)) known.push(j.batch_id);
+  document.getElementById('runmsg').textContent = '批次 ' + j.batch_id + ' 已提交';
+  // 提交后立即可继续发下一批; 按钮不禁用
+  startPolling();
 };
-refresh();
+startPolling();
 </script>
 </body>
 </html>
@@ -299,14 +379,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, _list_batches())
         parts = [p for p in url.path.split("/") if p]
         if len(parts) == 3 and parts[:2] == ["api", "batch"]:
-            meta = _load_batch_meta(parts[2])
+            meta = _lookup_batch(parts[2])
             if not meta:
                 return self._json(404, {"error": "batch not found"})
             meta["id"] = parts[2]
             return self._json(200, meta)
-        if len(parts) == 5 and parts[:2] == ["api", "batch"] and parts[3] == "order":
+        if (len(parts) in (5, 6) and parts[:2] == ["api", "batch"]
+                and parts[3] == "order"
+                and (len(parts) == 5 or parts[5] == "layers")):
             batch_id, order_no = parts[2], parts[4]
-            meta = _load_batch_meta(batch_id)
+            meta = _lookup_batch(batch_id)
             if not meta:
                 return self._json(404, {"error": "batch not found"})
             try:
@@ -345,17 +427,19 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             return self._json(400, {"error": str(exc)})
 
-        if _run_lock.locked():
-            return self._json(409, {"error": "已有批跑在执行, 请稍候"})
-
         batch_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
         batch_dir = os.path.join(DATA_ROOT, batch_id)
         os.makedirs(batch_dir, exist_ok=True)
-        runner.write_status(os.path.join(batch_dir, "batch.json"), {
+        meta = {
             "id": batch_id, "mode": mode, "orders": orders,
             "state": "queued",
+            "results": [runner.base_result(o) for o in orders],
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        })
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        runner.write_status(os.path.join(batch_dir, "batch.json"), meta)
+        with _batches_lock:
+            _active_batches[batch_id] = {"meta": meta}
         threading.Thread(target=_execute, args=(batch_id, mode, orders),
                          daemon=True).start()
         self._json(202, {"batch_id": batch_id})
@@ -365,6 +449,14 @@ def main() -> None:
     os.makedirs(DATA_ROOT, exist_ok=True)
     if not os.path.isfile(EXPANDER_BIN):
         raise SystemExit(f"找不到 ELF 展开器: {EXPANDER_BIN} (先 make)")
+
+    def _shutdown(signum, frame):
+        runner.terminate_all()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"预检页监听 http://0.0.0.0:{PORT} (data={DATA_ROOT}, elf={EXPANDER_BIN})")
     httpd.serve_forever()
