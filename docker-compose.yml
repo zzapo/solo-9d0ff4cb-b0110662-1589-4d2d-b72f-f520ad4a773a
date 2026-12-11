@@ -1,0 +1,18 @@
+services:
+  preflight:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: photoplot-preflight:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - preflight-data:/opt/preflight/data
+    security_opt:
+      # 允许 ELF 内 setrlimit / sigaltstack / 真实 SIGSEGV (默认 seccomp 已放行,
+      # 此处显式声明不屏蔽这些能力)
+      - no-new-privileges:false
+    restart: unless-stopped
+
+volumes:
+  preflight-data:

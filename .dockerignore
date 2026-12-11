@@ -1,0 +1,6 @@
+.git
+data
+build
+__pycache__
+*.pyc
+tests
